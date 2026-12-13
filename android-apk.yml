@@ -1,0 +1,82 @@
+name: Build Pocket Books Tools APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Pick the NEWEST Android project (folders and ZIPs)
+        shell: bash
+        run: |
+          set -e
+          rm -rf source && mkdir source
+          CAND=$(mktemp)
+
+          # A) project folders already in the repo
+          for S in $(find . -type f \( -name settings.gradle.kts -o -name settings.gradle \) \
+                      -not -path "./source/*" -not -path "*/build/*" -not -path "./.git/*"); do
+            D=$(dirname "$S")
+            V=$(grep -hoE 'versionName *= *"[0-9.]+"' "$D/app/build.gradle.kts" "$D/app/build.gradle" 2>/dev/null | head -1 | grep -oE '[0-9]+(\.[0-9]+)*' || true)
+            echo "${V:-0} DIR $D" >> "$CAND"
+          done
+
+          # B) project ZIPs (APK zips and other zips are skipped automatically)
+          while IFS= read -r Z; do
+            if unzip -l "$Z" | grep -qE "settings\.gradle(\.kts)?$"; then
+              GP=$(unzip -Z1 "$Z" | grep -E "app/build\.gradle(\.kts)?$" | head -1 || true)
+              V=""
+              if [ -n "$GP" ]; then V=$(unzip -p "$Z" "$GP" | grep -hoE 'versionName *= *"[0-9.]+"' | head -1 | grep -oE '[0-9]+(\.[0-9]+)*' || true); fi
+              echo "${V:-0} ZIP $Z" >> "$CAND"
+            fi
+          done < <(find . -maxdepth 3 -name "*.zip" -not -path "./source/*" -not -path "./.git/*")
+
+          echo "=== Projects found (version, type, path) ==="
+          sort -V "$CAND"
+          BEST=$(sort -V "$CAND" | tail -n 1)
+          if [ -z "$BEST" ]; then echo "ERROR: no Android project found. Upload the project ZIP or folder."; exit 1; fi
+          echo ">>> Using: $BEST"
+
+          KIND=$(echo "$BEST" | awk '{print $2}')
+          REST=$(echo "$BEST" | cut -d' ' -f3-)
+          if [ "$KIND" = "ZIP" ]; then
+            unzip -q "$REST" -d source
+            DIR=$(find source -type f \( -name settings.gradle.kts -o -name settings.gradle \) -not -path "*/build/*" | head -n 1 | xargs -r dirname)
+          else
+            DIR="$REST"
+          fi
+          echo "Project folder: $DIR"
+          grep -E "versionName|versionCode" "$DIR/app/build.gradle.kts" 2>/dev/null || true
+          echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
+
+      - name: Setup Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Build Debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: gradle --no-daemon --stacktrace :app:assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: PocketBooksTools-APK
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
